@@ -1,0 +1,19 @@
+Open this project folder in Claude Code.
+
+First task: inspect the folder structure, notebooks, model artifacts, and documentation. Do not modify files or train models yet.
+
+Verify:
+1. Exact base model ID and revision for each Qwen adapter.
+2. Whether the two Qwen adapters can safely share one base model instance.
+3. Required tokenizer and adapter files for each Qwen model.
+4. The binary classifier artifact and every preprocessing/feature-engineering dependency required for inference.
+5. Label mappings and expected input/output schemas for all three models.
+6. GPU memory requirements and a practical loading strategy.
+
+Then return:
+- Files found and missing.
+- Compatibility issues.
+- Proposed backend/frontend architecture.
+- Test plan for each model and the complete interview flow.
+
+Wait for approval before implementing. Do not retrain, overwrite, or modify the original model artifacts or notebooks.

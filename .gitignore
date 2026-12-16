@@ -1,0 +1,35 @@
+# Model weights and checkpoints
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+checkpoint-*/
+models/**
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+dist/
+build/
+
+# Runtime outputs and private data
+outputs/
+data/sample_inputs/*
+!data/sample_inputs/README.md
+*.log
+.DS_Store
+Thumbs.db
+
+# Interview database (candidate data)
+data/*.sqlite3*
