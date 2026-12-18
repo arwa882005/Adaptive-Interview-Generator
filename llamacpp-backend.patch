@@ -1,0 +1,488 @@
+diff --git a/.env.example b/.env.example
+index 34651ce..2ef5dae 100644
+--- a/.env.example
++++ b/.env.example
+@@ -15,6 +15,13 @@ DEVICE=auto              # auto | cuda | cpu
+ LOAD_IN_4BIT=1           # 4-bit NF4 + double quant + fp16 compute (training configuration)
+ SHARE_BASE=1             # 1 = one base, both adapters attached; 0 = keep one adapter at a time
+ 
++# ---- LLM backend ----
++# transformers = original path (bitsandbytes 4-bit, ~2 tokens/s on a GTX 1650)
++# llamacpp     = GGUF base + LoRA adapters in llama-server (much faster). See documentation/LLAMACPP_SETUP.md
++LLM_BACKEND=transformers
++LLAMACPP_URL=http://127.0.0.1:8080
++LLAMACPP_TIMEOUT=900
++
+ # ---- Inference (values from the original notebooks) ----
+ GENERATION_MAX_NEW_TOKENS=180
+ GENERATION_REPETITION_PENALTY=1.05
+diff --git a/README.md b/README.md
+index 86570e1..7108cb9 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,7 @@ Both commands start from the project root, each in its own terminal.
+ 
+ ## Known limits
+ 
+-- **Speed:** on a GTX 1650 the models write about 2–3 tokens per second. Each interviewer reply takes 20–60 s. If a background evaluation is already running, a reply can wait for it.
++- **Speed:** on a GTX 1650 the models write about 2–3 tokens per second. Each interviewer reply takes 20–60 s. If a background evaluation is already running, a reply can wait for it. For a much faster setup, run the models with llama.cpp: see `documentation/LLAMACPP_SETUP.md`.
+ - **Evaluator format errors:** the evaluator sometimes produces slightly malformed JSON, which is also why the training notebook reported 89% valid outputs. Two narrow repairs fix only the formatting, and the result is flagged in the report.
+ - **Binary classifier:** it relies heavily on answer length, and its confidence is uncalibrated. Treat it as a review aid.
+ - **Reference answers:** each question's reference answer and criteria are written by the base model with the adapters turned off.
+diff --git a/app/backend/ais_core/config.py b/app/backend/ais_core/config.py
+index d312a1e..0691242 100644
+--- a/app/backend/ais_core/config.py
++++ b/app/backend/ais_core/config.py
+@@ -61,5 +61,15 @@ class ModelConfig:
+     evaluation_max_prompt_tokens: int = int(os.environ.get("EVALUATION_MAX_PROMPT_TOKENS", "1300"))
+     generation_max_prompt_tokens: int = int(os.environ.get("GENERATION_MAX_PROMPT_TOKENS", "1800"))
+ 
++    # "transformers" = Qwen3-4B in-process via transformers + bitsandbytes (the original path).
++    # "llamacpp"     = GGUF base + GGUF LoRA adapters served by llama-server (much faster on a
++    #                  4 GB GPU). See scripts/export_gguf.py and scripts/start_llama_server.ps1.
++    llm_backend: str = os.environ.get("LLM_BACKEND", "transformers").strip().lower()
++    llamacpp_url: str = os.environ.get("LLAMACPP_URL", "http://127.0.0.1:8080")
++    llamacpp_timeout: float = float(os.environ.get("LLAMACPP_TIMEOUT", "900"))
++    # Each adapter is found in llama-server's /lora-adapters list by a substring of its path.
++    llamacpp_generation_lora_match: str = os.environ.get("LLAMACPP_GENERATION_LORA_MATCH", "generation")
++    llamacpp_evaluation_lora_match: str = os.environ.get("LLAMACPP_EVALUATION_LORA_MATCH", "evaluation")
++
+ 
+ CONFIG = ModelConfig()
+diff --git a/app/backend/ais_core/llamacpp.py b/app/backend/ais_core/llamacpp.py
+new file mode 100644
+index 0000000..7ac537d
+--- /dev/null
++++ b/app/backend/ais_core/llamacpp.py
+@@ -0,0 +1,184 @@
++"""Qwen3-4B served by llama.cpp (`llama-server`): GGUF base + both LoRA adapters.
++
++Drop-in replacement for QwenManager (same load / generate / count_tokens / memory_stats
++interface), selected with LLM_BACKEND=llamacpp. It is much faster on small GPUs such as the
++GTX 1650, because llama.cpp's quantized kernels decode far more tokens per second than
++bitsandbytes 4-bit at batch size 1.
++
++How it maps to the transformers path:
++  * One GGUF base + two GGUF LoRA adapters, loaded once by llama-server with
++    `--lora-init-without-apply`. The adapter for each request is chosen per request with the
++    `lora` field (scale 1.0 for the chosen adapter, 0.0 for the others), like set_adapter().
++    `adapter=None` sends no adapter, i.e. the plain base model.
++  * The prompt text is built locally with the SAME tokenizer and chat template as before
++    (enable_thinking=False) and sent to the server as token ids, so the model sees exactly
++    the token sequence the transformers path would build.
++  * Greedy decoding (temperature 0, top_k 1). repetition_penalty is applied over the whole
++    context (repeat_last_n=-1), the closest match to transformers' repetition penalty.
++
++Outputs are close to, but not bit-identical with, the NF4 transformers path: the base is
++quantized with a different 4-bit scheme (e.g. Q4_K_M instead of NF4).
++
++All requests are serialized with a lock, like QwenManager: one GPU, one request at a time.
++"""
++from __future__ import annotations
++
++import json
++import logging
++import threading
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++from typing import Any, Iterable
++
++from .config import CONFIG, ModelConfig
++from .llm import EVALUATION, GENERATION, GenerationResult, ModelNotLoadedError
++
++log = logging.getLogger(__name__)
++
++
++class LlamaCppError(RuntimeError):
++    pass
++
++
++class LlamaCppManager:
++    def __init__(self, config: ModelConfig = CONFIG):
++        self.cfg = config
++        self.base_url = config.llamacpp_url.rstrip("/")
++        self.tokenizer = None
++        self.device = "llama.cpp"
++        self.loaded_adapters: list[str] = []
++        self._adapter_ids: dict[str, int] = {}
++        self._all_ids: list[int] = []
++        self._lock = threading.RLock()
++
++    # ------------------------------------------------------------------ http
++    def _request(self, method: str, path: str, body: dict[str, Any] | None = None,
++                 timeout: float | None = None) -> Any:
++        data = json.dumps(body).encode("utf-8") if body is not None else None
++        req = urllib.request.Request(self.base_url + path, data=data, method=method,
++                                     headers={"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(req, timeout=timeout or self.cfg.llamacpp_timeout) as resp:
++                return json.loads(resp.read().decode("utf-8"))
++        except urllib.error.HTTPError as e:
++            detail = e.read().decode("utf-8", "replace")[:300]
++            raise LlamaCppError(f"llama-server {path} returned HTTP {e.code}: {detail}") from e
++        except urllib.error.URLError as e:
++            raise LlamaCppError(f"Cannot reach llama-server at {self.base_url}: {e.reason}") from e
++
++    def _wait_healthy(self, timeout: float = 600.0) -> None:
++        """llama-server answers /health with 503 while the model is loading."""
++        t0 = time.perf_counter()
++        last = None
++        while time.perf_counter() - t0 < timeout:
++            try:
++                if self._request("GET", "/health", timeout=10).get("status") == "ok":
++                    return
++            except LlamaCppError as e:
++                last = e
++            time.sleep(2)
++        raise LlamaCppError(f"llama-server did not become ready in {timeout:.0f}s ({last})")
++
++    # ------------------------------------------------------------------ loading
++    def load(self, adapters: Iterable[str] = (GENERATION, EVALUATION)) -> None:
++        from transformers import AutoTokenizer
++
++        with self._lock:
++            t0 = time.perf_counter()
++            if self.tokenizer is None:
++                # Same tokenizer/chat template as the transformers path (saved with the adapters).
++                self.tokenizer = AutoTokenizer.from_pretrained(str(self.cfg.generation_adapter_dir))
++            self._wait_healthy()
++            listed = self._request("GET", "/lora-adapters")
++            self._all_ids = [int(a["id"]) for a in listed]
++            names = {GENERATION: self.cfg.llamacpp_generation_lora_match,
++                     EVALUATION: self.cfg.llamacpp_evaluation_lora_match}
++            self._adapter_ids = {}
++            for name, needle in names.items():
++                hits = [a for a in listed if needle.lower() in Path(str(a.get("path", ""))).name.lower()]
++                if len(hits) == 1:
++                    self._adapter_ids[name] = int(hits[0]["id"])
++            self.loaded_adapters = []
++            for a in adapters:
++                self.ensure_adapter(a)
++            log.info("llama-server ready at %s (adapters %s) in %.1fs", self.base_url,
++                     self._adapter_ids, time.perf_counter() - t0)
++
++    def ensure_adapter(self, name: str) -> None:
++        with self._lock:
++            if self.tokenizer is None:
++                raise ModelNotLoadedError("Call load() first")
++            if name in self.loaded_adapters:
++                return
++            if name not in self._adapter_ids:
++                raise LlamaCppError(
++                    f"LoRA adapter '{name}' is not loaded in llama-server. Start it with "
++                    f"--lora <{name} adapter>.gguf (the file name must contain "
++                    f"'{self.cfg.llamacpp_generation_lora_match if name == GENERATION else self.cfg.llamacpp_evaluation_lora_match}').")
++            self.loaded_adapters.append(name)
++
++    def drop_adapter(self, name: str) -> None:  # adapters live in the server; nothing to free
++        return
++
++    def unload(self) -> None:
++        with self._lock:
++            self.loaded_adapters = []
++
++    # ------------------------------------------------------------------ inference
++    def _chat_text(self, prompt: str) -> str:
++        return self.tokenizer.apply_chat_template(
++            [{"role": "user", "content": prompt}], tokenize=False,
++            add_generation_prompt=True, enable_thinking=False)
++
++    def count_tokens(self, prompt: str) -> int:
++        return len(self.tokenizer(self._chat_text(prompt))["input_ids"])
++
++    def generate(self, prompt: str, *, adapter: str | None, max_new_tokens: int,
++                 repetition_penalty: float | None = None, max_prompt_tokens: int | None = None) -> GenerationResult:
++        with self._lock:
++            if self.tokenizer is None:
++                raise ModelNotLoadedError("Call load() first")
++            if adapter is not None:
++                self.ensure_adapter(adapter)
++            ids = self.tokenizer(self._chat_text(prompt))["input_ids"]
++            n_prompt = len(ids)
++            if max_prompt_tokens and n_prompt > max_prompt_tokens:
++                raise ValueError(f"Prompt too long: {n_prompt} tokens > {max_prompt_tokens}")
++
++            # Every adapter is listed: 1.0 for the chosen one, 0.0 for the rest (= base model).
++            chosen = self._adapter_ids.get(adapter) if adapter is not None else None
++            lora = [{"id": i, "scale": 1.0 if i == chosen else 0.0} for i in self._all_ids]
++            body = {
++                "prompt": ids,
++                "n_predict": max_new_tokens,
++                "temperature": 0.0,
++                "top_k": 1,
++                "top_p": 1.0,
++                "min_p": 0.0,
++                "repeat_penalty": repetition_penalty if repetition_penalty is not None else 1.0,
++                "repeat_last_n": -1,
++                "cache_prompt": True,
++                "lora": lora,
++                "stream": False,
++            }
++            t0 = time.perf_counter()
++            out = self._request("POST", "/completion", body)
++            seconds = time.perf_counter() - t0
++            new_tokens = int(out.get("tokens_predicted") or 0)
++            return GenerationResult(
++                text=str(out.get("content", "")).strip(), adapter=adapter, prompt_tokens=n_prompt,
++                new_tokens=new_tokens, seconds=seconds,
++                hit_token_limit=out.get("stop_type") == "limit" or new_tokens >= max_new_tokens)
++
++    # ------------------------------------------------------------------ diagnostics
++    def memory_stats(self) -> dict:
++        info: dict[str, Any] = {"device": "llama.cpp", "url": self.base_url, "adapter_ids": self._adapter_ids}
++        try:
++            props = self._request("GET", "/props", timeout=5)
++            info["model_path"] = props.get("model_path")
++            info["n_ctx"] = (props.get("default_generation_settings") or {}).get("n_ctx")
++        except LlamaCppError:
++            pass
++        return info
+diff --git a/app/backend/server/models.py b/app/backend/server/models.py
+index 6e854d8..4656574 100644
+--- a/app/backend/server/models.py
++++ b/app/backend/server/models.py
+@@ -93,7 +93,7 @@ class ModelHub:
+         self.settings = settings
+         self.config = config
+         self.mock = settings.mock_models
+-        self.qwen: QwenManager | MockQwen = MockQwen() if self.mock else QwenManager(config)
++        self.qwen: QwenManager | MockQwen = MockQwen() if self.mock else self._real_qwen(config)
+         self.binary = BinaryClassifierService(config.binary_classifier_dir, config.binary_model_file)
+         self.status: dict[str, Any] = {"qwen": "not_loaded", "binary": "not_loaded", "error": None,
+                                        "load_seconds": {}}
+@@ -101,9 +101,20 @@ class ModelHub:
+         self._done = threading.Event()  # loading finished (ready or failed)
+         self._thread: threading.Thread | None = None
+ 
++    @staticmethod
++    def _real_qwen(config: ModelConfig):
++        if config.llm_backend == "llamacpp":
++            from ais_core.llamacpp import LlamaCppManager
++            return LlamaCppManager(config)
++        if config.llm_backend != "transformers":
++            raise ValueError(f"LLM_BACKEND must be 'transformers' or 'llamacpp', not {config.llm_backend!r}")
++        return QwenManager(config)
++
+     @property
+     def model_label(self) -> str:
+-        return "mock" if self.mock else "qwen3-4b"
++        if self.mock:
++            return "mock"
++        return "qwen3-4b-gguf" if self.config.llm_backend == "llamacpp" else "qwen3-4b"
+ 
+     def start_loading(self) -> None:
+         if self._thread is None:
+diff --git a/documentation/LLAMACPP_SETUP.md b/documentation/LLAMACPP_SETUP.md
+new file mode 100644
+index 0000000..642a17c
+--- /dev/null
++++ b/documentation/LLAMACPP_SETUP.md
+@@ -0,0 +1,66 @@
++# Faster models with llama.cpp (LLM_BACKEND=llamacpp)
++
++The original backend runs Qwen3-4B through transformers + bitsandbytes 4-bit. On a 4 GB GTX 1650
++that decodes about 1.5–2.5 tokens/s, so each interviewer reply takes 30–60 s or more. llama.cpp
++runs the same model and the same two LoRA adapters from GGUF files, with kernels built for
++small GPUs. It is usually several times faster on this kind of card. These numbers are estimates;
++measure on your machine (each record's `meta.seconds` and `new_tokens` show the real speed).
++
++Nothing else in the app changes: the prompts, the parsers, the policy and the binary classifier are
++the same. The backend still builds every prompt with the adapters' own tokenizer and chat template
++(`enable_thinking=False`) and sends the exact token ids. Decoding is still greedy.
++
++**Expected difference:** outputs are close to the transformers path but not bit-identical, because
++the base is quantized with Q4_K_M instead of NF4. Re-check a few interviews before relying on it.
++
++## 1. Get llama.cpp
++
++1. Download a prebuilt Windows release from https://github.com/ggml-org/llama.cpp/releases and
++   unzip it to `tools\llama-bin\` (it contains `llama-server.exe` and `llama-quantize.exe`).
++   - **CUDA build** (`...-bin-win-cuda-12.4-x64.zip` plus the matching `cudart-...` zip): fastest,
++     but it needs a newer NVIDIA driver than the 536.67 currently installed (that driver supports
++     CUDA 12.2). Update the driver from nvidia.com first.
++   - **Vulkan build** (`...-bin-win-vulkan-x64.zip`): works with the current driver, a bit slower
++     than CUDA but still far faster than bitsandbytes.
++2. Clone the source for the Python converters and install their requirements into the venv:
++
++```powershell
++git clone https://github.com/ggml-org/llama.cpp tools\llama.cpp
++.\.venv\Scripts\python -m pip install -r tools\llama.cpp\requirements\requirements-convert_hf_to_gguf.txt
++```
++
++`tools/` is only used locally. Don't commit it.
++
++## 2. Convert the models (once)
++
++```powershell
++.\.venv\Scripts\python scripts\export_gguf.py --llama-cpp tools\llama.cpp --quantize-bin tools\llama-bin\llama-quantize.exe
++```
++
++This writes `models\gguf\qwen3-4b-Q4_K_M.gguf` (~2.5 GB) and the two adapters
++`generation-lora-f16.gguf` and `evaluation-lora-f16.gguf`. It needs about 8 GB of free disk space
++for the temporary f16 file, which is deleted at the end. The adapters are kept separate, so one base
++serves both, like `SHARE_BASE=1`.
++
++## 3. Run
++
++Terminal 1, the model server:
++
++```powershell
++powershell -ExecutionPolicy Bypass -File scripts\start_llama_server.ps1
++```
++
++Wait for `server is listening on http://127.0.0.1:8080`. It loads in seconds, not minutes.
++
++Terminal 2: set `LLM_BACKEND=llamacpp` in `.env`, then start the backend as usual
++(`scripts\start_backend.ps1`). `GET /api/health` shows `memory.device = "llama.cpp"` and the adapter
++ids it found.
++
++## Tuning
++
++- **Out of VRAM?** Close GPU apps, or start with `-Layers 30` to keep a few layers on the CPU.
++- **More quality, more VRAM:** `export_gguf.py --quant Q5_K_M` and `start_llama_server.ps1 -Quant Q5_K_M`.
++- `EVALUATION_TIMING=background` still helps: the next question never waits for an evaluation.
++- If the backend can't find an adapter, its GGUF file name must contain `generation` / `evaluation`
++  (or set `LLAMACPP_GENERATION_LORA_MATCH` / `LLAMACPP_EVALUATION_LORA_MATCH`).
++- To go back, set `LLM_BACKEND=transformers`.
+diff --git a/scripts/export_gguf.py b/scripts/export_gguf.py
+new file mode 100644
+index 0000000..1ec74a3
+--- /dev/null
++++ b/scripts/export_gguf.py
+@@ -0,0 +1,98 @@
++"""Convert the Qwen3-4B base and both LoRA adapters to GGUF for llama.cpp (LLM_BACKEND=llamacpp).
++
++Produces, in models/gguf/:
++    qwen3-4b-f16.gguf              intermediate full-precision base (deleted unless --keep-f16)
++    qwen3-4b-<QUANT>.gguf          quantized base that llama-server loads (default Q4_K_M)
++    generation-lora-f16.gguf       generation adapter
++    evaluation-lora-f16.gguf       evaluation adapter
++
++The adapters stay separate (not merged), so one base serves both, exactly like SHARE_BASE=1.
++
++Needs a llama.cpp checkout (for the Python converters) and its llama-quantize binary
++(included in the prebuilt release zips):
++
++    git clone https://github.com/ggml-org/llama.cpp tools/llama.cpp
++    .venv\\Scripts\\python -m pip install -r tools/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
++    .venv\\Scripts\\python scripts/export_gguf.py --llama-cpp tools/llama.cpp --quantize-bin tools/llama-bin/llama-quantize.exe
++
++Paths default to the same .env values the backend uses.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import shutil
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "app" / "backend"))
++
++from ais_core.config import CONFIG  # noqa: E402  (also loads .env)
++
++
++def run(cmd: list[str]) -> None:
++    print(">", " ".join(cmd), flush=True)
++    subprocess.run(cmd, check=True)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--llama-cpp", type=Path, required=True, help="llama.cpp source checkout (has convert_hf_to_gguf.py)")
++    ap.add_argument("--quantize-bin", type=Path, default=None,
++                    help="path to llama-quantize(.exe); default: found on PATH")
++    ap.add_argument("--quant", default="Q4_K_M", help="base quantization type (Q4_K_M fits 4 GB GPUs; Q5_K_M if VRAM allows)")
++    ap.add_argument("--out", type=Path, default=ROOT / "models" / "gguf")
++    ap.add_argument("--keep-f16", action="store_true", help="keep the intermediate f16 base GGUF (~8 GB)")
++    ap.add_argument("--force", action="store_true", help="overwrite existing outputs")
++    a = ap.parse_args()
++
++    lc = a.llama_cpp.resolve()
++    conv_base, conv_lora = lc / "convert_hf_to_gguf.py", lc / "convert_lora_to_gguf.py"
++    for f in (conv_base, conv_lora):
++        if not f.exists():
++            sys.exit(f"Not found: {f} (is --llama-cpp a llama.cpp checkout?)")
++    quant_bin = str(a.quantize_bin) if a.quantize_bin else (shutil.which("llama-quantize") or "")
++    if not quant_bin or not Path(quant_bin).exists():
++        sys.exit("llama-quantize not found: pass --quantize-bin (it is in the llama.cpp release zip)")
++
++    base_dir = CONFIG.base_model_dir
++    if not (base_dir / "config.json").exists():
++        sys.exit(f"Base model not found in {base_dir}. Run scripts/download_base_model.py first.")
++    a.out.mkdir(parents=True, exist_ok=True)
++    py = sys.executable
++
++    f16 = a.out / "qwen3-4b-f16.gguf"
++    quant = a.out / f"qwen3-4b-{a.quant}.gguf"
++    if a.force or not quant.exists():
++        if a.force or not f16.exists():
++            run([py, str(conv_base), str(base_dir), "--outtype", "f16", "--outfile", str(f16)])
++        run([quant_bin, str(f16), str(quant), a.quant])
++        if not a.keep_f16:
++            f16.unlink(missing_ok=True)
++    else:
++        print("exists:", quant)
++
++    for name, adapter_dir in (("generation", CONFIG.generation_adapter_dir),
++                              ("evaluation", CONFIG.evaluation_adapter_dir)):
++        out = a.out / f"{name}-lora-f16.gguf"
++        if out.exists() and not a.force:
++            print("exists:", out)
++            continue
++        if not (adapter_dir / "adapter_config.json").exists():
++            sys.exit(f"Adapter not found in {adapter_dir}")
++        # --base points at the local base config, so nothing is downloaded from the Hub.
++        run([py, str(conv_lora), str(adapter_dir), "--base", str(base_dir), "--outtype", "f16",
++             "--outfile", str(out)])
++
++    print("\nDone. Files in", a.out)
++    for f in sorted(a.out.glob("*.gguf")):
++        print(f"  {f.name}  {f.stat().st_size / 1024**3:.2f} GB")
++    print("\nNext: scripts\\start_llama_server.ps1, then set LLM_BACKEND=llamacpp in .env and start the backend.")
++    return 0
++
++
++if __name__ == "__main__":
++    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
++    raise SystemExit(main())
+diff --git a/scripts/start_llama_server.ps1 b/scripts/start_llama_server.ps1
+new file mode 100644
+index 0000000..c6477de
+--- /dev/null
++++ b/scripts/start_llama_server.ps1
+@@ -0,0 +1,30 @@
++# Starts llama-server with the GGUF base and both LoRA adapters (for LLM_BACKEND=llamacpp).
++# Usage (project root):
++#   powershell -ExecutionPolicy Bypass -File scripts\start_llama_server.ps1 [-Bin tools\llama-bin] [-Quant Q4_K_M] [-Ctx 2560] [-Port 8080]
++#
++# Memory on a 4 GB GTX 1650: Q4_K_M base ~2.5 GB + adapters ~0.15 GB + KV cache (q8_0, 2560 tokens)
++# ~0.2 GB. Longest prompt + output in the app is about 1800 + 180 or 1300 + 512 tokens, so 2560 is enough.
++# If it still runs out of VRAM, lower -Layers (e.g. 30) to keep a few layers on the CPU.
++param(
++    [string]$Bin = "tools\llama-bin",
++    [string]$Quant = "Q4_K_M",
++    [int]$Ctx = 2560,
++    [int]$Port = 8080,
++    [int]$Layers = 99
++)
++$root = Split-Path -Parent $PSScriptRoot
++Set-Location $root
++$gguf = Join-Path $root "models\gguf"
++$server = Join-Path $Bin "llama-server.exe"
++if (-not (Test-Path $server)) { Write-Error "llama-server.exe not found in $Bin"; exit 1 }
++$base = Join-Path $gguf "qwen3-4b-$Quant.gguf"
++$gen = Join-Path $gguf "generation-lora-f16.gguf"
++$eval = Join-Path $gguf "evaluation-lora-f16.gguf"
++foreach ($f in @($base, $gen, $eval)) {
++    if (-not (Test-Path $f)) { Write-Error "Missing $f. Run scripts\export_gguf.py first."; exit 1 }
++}
++# --lora-init-without-apply: adapters start at scale 0; the backend picks one per request.
++# -np 1: one request at a time (the backend serializes anyway), so all VRAM goes to one slot.
++& $server -m $base --lora $gen --lora $eval --lora-init-without-apply `
++    -ngl $Layers -c $Ctx -np 1 -fa on --cache-type-k q8_0 --cache-type-v q8_0 `
++    --host 127.0.0.1 --port $Port
