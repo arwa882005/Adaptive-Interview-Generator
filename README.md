@@ -1,3 +1,8 @@
+Demo Video Link: https://drive.google.com/file/d/1htSpOqR7A460xdAfM2LruJ3HvnGaNBQ5/view?usp=drive_link
+
+
+Models Link: https://drive.google.com/drive/folders/1HmjXWS6vy_jHBjiu0h7oiCLmy6y4clMb?usp=drive_link
+
 # Frontend: React, Vite and TypeScript
 
 ## Screens
